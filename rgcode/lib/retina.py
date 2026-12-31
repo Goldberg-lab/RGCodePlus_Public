@@ -3,27 +3,40 @@ from tifffile import TiffFile
 from skimage.transform import rescale, resize
 from skimage.exposure import rescale_intensity
 from skimage.measure import label, regionprops
-from skimage.draw import circle
-from skimage.morphology import binary_dilation, disk, remove_small_objects
+try:
+    from skimage.draw import disk as _draw_disk
+except ImportError:
+    _draw_disk = None
+    from skimage.draw import circle as _draw_circle
+from skimage.morphology import disk, remove_small_objects
 from skimage.segmentation import find_boundaries
 from skimage.io import imsave, imread
 # from matplotlib import rcParams
 # from keras_unet.utils import get_patches, plot_patches
-from skimage.util import view_as_windows, view_as_blocks, montage, crop, img_as_float, img_as_ubyte
+from skimage.util import view_as_windows, view_as_blocks, img_as_float, img_as_float32, img_as_ubyte
+import cv2
+from scipy.ndimage import gaussian_filter
 import matplotlib
 matplotlib.use('Agg')  # Use non-GUI backend before importing pyplot
 import matplotlib.pyplot as plt
 plt.ioff()
-import seaborn as sns
 import matplotlib.cm as cm
-import seaborn as sns
 import numpy as np
 import pandas as pd
 import os
 from collections import Counter
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import Normalize
-from tifffile import imsave
+try:
+    from tifffile import imwrite as imsave
+except ImportError:
+    from tifffile import imsave
+
+
+def _disk_coords(r, c, radius, shape):
+    if _draw_disk is not None:
+        return _draw_disk((r, c), radius, shape=shape)
+    return _draw_circle(r, c, radius, shape=shape)
 
 class Retina(object):
 
@@ -54,8 +67,17 @@ class Retina(object):
             else:
                 self.x_resolution = self.resolution
                 self.y_resolution = self.resolution
-            image = img_as_float(tif.asarray())
-            image = rescale_intensity(image)
+            raw = tif.asarray()
+            image = img_as_float32(raw)
+            del raw
+            imin = float(image.min())
+            imax = float(image.max())
+            if imax > imin:
+                image -= np.float32(imin)
+                image /= np.float32(imax - imin)
+                np.clip(image, 0.0, 1.0, out=image)
+            else:
+                image = rescale_intensity(image)
             self.original_image = image
 
             # rescales to the target scale
@@ -133,7 +155,14 @@ class Retina(object):
         blocks = np.reshape(blocks, (blocks.shape[0] * blocks.shape[1], blocks.shape[2], blocks.shape[3]))
 
         if rescale_int is True:
-            blocks = np.array([rescale_intensity(block) for block in blocks])
+            bmin = blocks.min(axis=(1, 2), keepdims=True)
+            bmax = blocks.max(axis=(1, 2), keepdims=True)
+            span = bmax - bmin
+            valid = span > 0
+            out = np.empty_like(blocks)
+            np.subtract(blocks, bmin, out=out)
+            np.divide(out, np.where(valid, span, 1), out=out)
+            blocks = np.where(valid, out, np.clip(blocks, 0, 1))
 
         return blocks, new_shape
     
@@ -190,7 +219,7 @@ class Retina(object):
             )
 
         height, width = mask.shape
-        ys, xs = np.nonzero(mask)
+        mask_bool = mask if mask.dtype == np.bool_ else (mask > 0)
 
         if (
             not hasattr(self, 'centroids')
@@ -199,10 +228,30 @@ class Retina(object):
         ):
             raise ValueError('No centroids found. Run get_properties() first.')
 
-        # Area per pixel calculation (mm²)
-        mask_pixels = np.count_nonzero(mask)
+        center_x = width // 2
+        center_y = height // 2
+
+        # Pass 1 (row-chunked): count mask pixels and find max_radius without
+        # materializing full-frame coordinate arrays.
+        chunk_rows = 512
+        mask_pixels = 0
+        max_r_sq = 0
+        for r0 in range(0, height, chunk_rows):
+            r1 = min(r0 + chunk_rows, height)
+            ry, rx = np.nonzero(mask_bool[r0:r1])
+            if ry.size == 0:
+                continue
+            mask_pixels += int(ry.size)
+            dx = rx - center_x
+            dy = (ry + r0) - center_y
+            r_sq = int(np.max(dx * dx + dy * dy))
+            if r_sq > max_r_sq:
+                max_r_sq = r_sq
+
         if mask_pixels == 0:
             raise ValueError('Mask is empty; cannot compute areas.')
+
+        # Area per pixel calculation (mm²)
         if hasattr(self, 'area') and self.area is not None and self.area > 0:
             pixel_area_mm2 = self.area / mask_pixels
         else:
@@ -214,32 +263,15 @@ class Retina(object):
         x = self.centroids[:, 1]
         y = self.centroids[:, 0]
 
-        center_x = width // 2
-        center_y = height // 2
-
-        max_radius = np.max(np.sqrt((xs - center_x) ** 2 + (ys - center_y) ** 2))
+        max_radius = float(np.sqrt(max_r_sq))
         radii = np.linspace(0, max_radius, num_rings + 1)
-
-        # The angles work as follows: 0° = Top (12 o'clock), rotating clockwise
-        Y, X = np.ogrid[:height, :width]
-        dist_map = np.sqrt((X - center_x) ** 2 + (Y - center_y) ** 2)
-        angle_map = (
-            np.degrees(np.arctan2(X - center_x, center_y - Y)) + 360.0
-        ) % 360.0
 
         # Divider lines rotater
         fixed_bounds = [(theta_0 + k * 90.0) % 360.0 for k in range(5)]
-        ring_angle_bounds = {i: fixed_bounds for i in range(num_rings)}
 
-        rgc_coords = np.array(list(zip(x, y)))
-        distances = np.sqrt(
-            (rgc_coords[:, 0] - center_x) ** 2 + (rgc_coords[:, 1] - center_y) ** 2
-        )
+        distances = np.sqrt((x - center_x) ** 2 + (y - center_y) ** 2)
         angles = (
-            np.degrees(
-                np.arctan2(rgc_coords[:, 0] - center_x, center_y - rgc_coords[:, 1])
-            )
-            + 360.0
+            np.degrees(np.arctan2(x - center_x, center_y - y)) + 360.0
         ) % 360.0
 
         ring_idx = np.digitize(distances, radii) - 1
@@ -250,35 +282,52 @@ class Retina(object):
         sector_idx = (shifted_angles // 90).astype(int)
         sector_idx = np.clip(sector_idx, 0, 3)
 
-        region_ids = list(zip(ring_idx.tolist(), sector_idx.tolist()))
+        n_regions = num_rings * 4
+        cell_counts_arr = np.bincount(ring_idx * 4 + sector_idx, minlength=n_regions)
+        cell_counts = Counter({
+            (i, q): int(cell_counts_arr[i * 4 + q])
+            for i in range(num_rings)
+            for q in range(4)
+            if cell_counts_arr[i * 4 + q] > 0
+        })
 
-        # Compute region areas in mm² 
-        shifted_angle_map = (angle_map - theta_0) % 360.0
-        region_areas = {}
+        # Pass 2 (row-chunked): classify foreground pixels once, accumulate
+        # region areas via bincount, and record compact per-pixel region IDs.
+        region_dtype = np.uint8 if n_regions < 255 else np.int32
+        bg_val = 255 if region_dtype == np.uint8 else n_regions
+        region_idx_map = np.full((height, width), bg_val, dtype=region_dtype)
+        region_pixel_counts = np.zeros(n_regions, dtype=np.int64)
 
-        for i in range(num_rings):
-            inner_r = radii[i]
-            outer_r = radii[i + 1]
-            ring_mask = (dist_map >= inner_r) & (dist_map < outer_r) & (mask > 0)
+        for r0 in range(0, height, chunk_rows):
+            r1 = min(r0 + chunk_rows, height)
+            ry, rx = np.nonzero(mask_bool[r0:r1])
+            if ry.size == 0:
+                continue
+            dx = rx - center_x
+            dy = (ry + r0) - center_y
+            pix_dist = np.sqrt(dx * dx + dy * dy)
+            pix_ring = np.searchsorted(radii, pix_dist, side='right') - 1
+            valid = (pix_ring >= 0) & (pix_ring < num_rings)
+            if not np.any(valid):
+                continue
+            ry_v = ry[valid] + r0
+            rx_v = rx[valid]
+            dx_v = dx[valid]
+            dy_v = dy[valid]
+            pix_angle = (np.degrees(np.arctan2(dx_v, -dy_v)) + 360.0) % 360.0
+            shifted = (pix_angle - theta_0) % 360.0
+            pix_quad = np.minimum((shifted // 90.0).astype(np.intp), 3)
+            flat_idx = pix_ring[valid] * 4 + pix_quad
+            region_pixel_counts += np.bincount(flat_idx, minlength=n_regions)
+            region_idx_map[ry_v, rx_v] = flat_idx
 
-            for q in range(4):
-                q_start = q * 90.0
-                q_end = (q + 1) * 90.0
-
-                if q == 3:
-                    angle_mask = (shifted_angle_map >= q_start) & (
-                        shifted_angle_map <= q_end
-                    )
-                else:
-                    angle_mask = (shifted_angle_map >= q_start) & (
-                        shifted_angle_map < q_end
-                    )
-
-                region_mask = ring_mask & angle_mask
-                region_areas[(i, q)] = np.sum(region_mask) * pixel_area_mm2
+        region_areas = {
+            (i, q): region_pixel_counts[i * 4 + q] * pixel_area_mm2
+            for i in range(num_rings)
+            for q in range(4)
+        }
 
         # Counts and densities (cells/mm²)
-        cell_counts = Counter(region_ids)
         densities = {
             k: (cell_counts.get(k, 0) / area if area > 0 else 0.0)
             for k, area in region_areas.items()
@@ -286,8 +335,7 @@ class Retina(object):
 
         total_area_mm2 = float(np.sum(list(region_areas.values())))
 
-        # Visualization
-        visual = np.zeros((*mask.shape, 3), dtype=np.uint8)
+        # Visualization via compact RGB LUT
         density_values = np.array(list(densities.values()))
         max_density = np.max(density_values) if density_values.size > 0 else 0.0
         norm_densities = {
@@ -295,30 +343,15 @@ class Retina(object):
             for k, v in densities.items()
         }
 
+        lut_size = 256 if region_dtype == np.uint8 else n_regions + 1
+        lut = np.zeros((lut_size, 3), dtype=np.uint8)
         for i in range(num_rings):
-            inner_r = radii[i]
-            outer_r = radii[i + 1]
-            ring_mask = (dist_map >= inner_r) & (dist_map < outer_r) & (mask > 0)
-
             for q in range(4):
-                q_start = q * 90.0
-                q_end = (q + 1) * 90.0
+                color = plt.cm.viridis(norm_densities.get((i, q), 0.0))[:3]
+                lut[i * 4 + q] = (np.asarray(color) * 255).astype(np.uint8)
 
-                if q == 3:
-                    quad_mask = (shifted_angle_map >= q_start) & (
-                        shifted_angle_map <= q_end
-                    )
-                else:
-                    quad_mask = (shifted_angle_map >= q_start) & (
-                        shifted_angle_map < q_end
-                    )
-
-                region_mask = ring_mask & quad_mask
-                density_norm = norm_densities.get((i, q), 0.0)
-                color = plt.cm.viridis(density_norm)[:3]
-
-                for c in range(3):
-                    visual[..., c][region_mask] = (color[c] * 255).astype(np.uint8)
+        visual = lut[region_idx_map]
+        del region_idx_map
 
         # Save raw image
         target_folder = folder or getattr(self, 'folder', '.')
@@ -329,7 +362,15 @@ class Retina(object):
         #print(f'Raw density image saved to {visual_save_path}')
 
         fig, ax = plt.subplots(figsize=(12, 12))
-        ax.imshow(visual)
+        max_dim = max(height, width)
+        if max_dim > 2048:
+            step = max_dim // 2048
+            ax.imshow(
+                visual[::step, ::step],
+                extent=(-0.5, width - 0.5, height - 0.5, -0.5),
+            )
+        else:
+            ax.imshow(visual)
 
         # Draw concentric circles
         for r in radii[1:]:
@@ -451,66 +492,104 @@ class Retina(object):
 
     def make_overlay(self):
 
-        # creates an image with dots on the cell's centorids
-        dot_image = np.zeros(self.prediction.shape)
+        # creates an image with dots on the cell's centroids (uint8, 8x less RAM than float64)
+        dot_image = np.zeros(self.prediction.shape, dtype=np.uint8)
 
         # sets the radius of the dots
-        # radius = int(2 * self.x_resolution / self.__target_res)
         radius = int(np.round((4 / 2.17) * self.x_resolution, 0))
 
-        # draws circels centred around the centroids
-        for coords in self.centroids:
-            rr, cc = circle(coords[0], coords[1], radius, shape=dot_image.shape)
-            dot_image[rr, cc] = 1
-        
-        dot_image = img_as_ubyte(dot_image > 0.5)
+        # draws circles centred around the centroids via exact morphological dilation
+        centroids = np.asarray(self.centroids)
+        if radius > 0 and centroids.size > 0:
+            h, w = dot_image.shape
+            if np.issubdtype(centroids.dtype, np.integer):
+                ys = centroids[:, 0]
+                xs = centroids[:, 1]
+                in_bounds = (ys >= 0) & (ys < h) & (xs >= 0) & (xs < w)
+                if np.all(in_bounds):
+                    dot_image[ys, xs] = 255
+                    yy, xx = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+                    kernel = ((yy * yy + xx * xx) < (radius * radius)).astype(np.uint8)
+                    if np.any(kernel):
+                        dot_image = cv2.dilate(
+                            dot_image,
+                            kernel,
+                            borderType=cv2.BORDER_CONSTANT,
+                            borderValue=0,
+                        )
+                else:
+                    for coords in centroids:
+                        rr, cc = _disk_coords(coords[0], coords[1], radius, dot_image.shape)
+                        dot_image[rr, cc] = 255
+            else:
+                for coords in centroids:
+                    rr, cc = _disk_coords(coords[0], coords[1], radius, dot_image.shape)
+                    dot_image[rr, cc] = 255
+
         self.dot_image = dot_image
 
-        # creates an empty blue chennel
-        blue = np.zeros(self.original_image.shape, dtype=np.ubyte)
-
-        # stacks the pictures in an RGB one
-        overlay = np.dstack([self.dot_image, img_as_ubyte(self.original_image), blue])
+        # stacks the pictures in an RGB image without allocating an extra blue channel
+        overlay = np.zeros((*self.original_image.shape, 3), dtype=np.uint8)
+        overlay[..., 0] = self.dot_image
+        overlay[..., 1] = img_as_ubyte(self.original_image)
 
         # makes a contour of the retina if available
         try:
             self.make_contour()
-            overlay = np.maximum(self.contour, overlay)
-            self.overlay = img_as_ubyte(overlay)
-        except:
-            self.overlay = img_as_ubyte(overlay)
+            np.maximum(overlay, self.contour, out=overlay)
+        except Exception:
+            pass
 
-        return img_as_ubyte(overlay)
+        self.overlay = overlay
+        return overlay
     
 
     def make_isodensity(self, cmap, bandwidth):
 
-        # TODO set DPI and COLORMAP
-        
         # Set maximum density
         max_density = 6000
         cell_count = self.count
         vmax = float(max_density * 10 / cell_count / 10000000)
         n_levels = 12
-        # print(f"vmax: {vmax}")
-
 
         centroids = self.centroids * (1/self.x_resolution)
 
-
         fig, ax = plt.subplots(figsize=(6, 5))
-        sns.kdeplot(centroids[:, 1], np.flip(centroids[:, 0]), cbar=False, legend=False, shade=True, shade_lowest=False, cmap=cmap, vmax=vmax, bw=bandwidth, n_levels=n_levels)
+
+        # Fast binned 2D Gaussian KDE (O(N + G^2) instead of O(N * G^2)),
+        # compatible with all seaborn/matplotlib versions.
+        x_pts = np.asarray(centroids[:, 1], dtype=np.float64)
+        y_pts = np.asarray(np.flip(centroids[:, 0]), dtype=np.float64)
+        bw = float(bandwidth)
+        if x_pts.size > 0 and bw > 0:
+            grid_size = 200
+            pad = 3.0 * bw
+            xmin, xmax = float(x_pts.min()) - pad, float(x_pts.max()) + pad
+            ymin, ymax = float(y_pts.min()) - pad, float(y_pts.max()) + pad
+            if xmax <= xmin:
+                xmax = xmin + 2.0 * bw
+            if ymax <= ymin:
+                ymax = ymin + 2.0 * bw
+            hist, x_edges, y_edges = np.histogram2d(
+                x_pts, y_pts, bins=grid_size, range=[[xmin, xmax], [ymin, ymax]]
+            )
+            dx = (xmax - xmin) / grid_size
+            dy = (ymax - ymin) / grid_size
+            z = hist.T / (x_pts.size * dx * dy)
+            z = gaussian_filter(z, sigma=(bw / dy, bw / dx), mode='constant')
+            xc = 0.5 * (x_edges[:-1] + x_edges[1:])
+            yc = 0.5 * (y_edges[:-1] + y_edges[1:])
+            levels = np.linspace(0.0, vmax, n_levels + 1)
+            ax.contourf(
+                xc, yc, z, levels=levels[1:], cmap=cmap, vmin=0.0, vmax=vmax, extend='max'
+            )
 
         # Sets scalebar converting the probability function to actual density
         scale_max = vmax / 10 * cell_count * 10000000
-        ###print("density", scale_max)
-        linspace = np.linspace(0, scale_max, n_levels + 1)
-        # print(linspace)
         m = plt.cm.ScalarMappable(cmap=cmap)
         m.set_array([0, scale_max])
         m.set_clim(0., scale_max)
-        plt.colorbar(m, ticks=np.linspace(0, scale_max, n_levels + 1))
-        # fig.axes[1].set_yticklabels(np.linspace(0, max_density * 1.1 , 11, dtype=np.int))
+        plt.colorbar(m, ax=ax, ticks=np.linspace(0, scale_max, n_levels + 1))
 
         # Set x,y labels
         label = "Position (µm)"
@@ -520,7 +599,7 @@ class Retina(object):
         fig.axes[0].axis('off')
 
         # Set scale label
-        fig.axes[1].set_ylabel("Density (cells/mm$\mathregular{^{2}}$)")
+        fig.axes[1].set_ylabel(r"Density (cells/mm$\mathregular{^{2}}$)")
 
         return fig
     
@@ -529,12 +608,18 @@ class Retina(object):
 
         # finds the contour of the retina
         contour = find_boundaries(self.segmentation)
-        contour = binary_dilation(contour, selem=disk(5))
+        kernel = disk(5).astype(np.uint8)
+        contour = cv2.dilate(
+            contour.astype(np.uint8),
+            kernel,
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        ).astype(bool)
 
         # stacks the contour so it can be blended in an overlay
-        white_contour = np.dstack([contour, contour, contour])
+        white_contour = np.repeat(contour[:, :, np.newaxis], 3, axis=2)
 
-        self.contour = img_as_ubyte(white_contour)
+        self.contour = white_contour.astype(np.uint8) * 255
 
         return white_contour
     
@@ -547,8 +632,11 @@ class Retina(object):
             total_area = np.count_nonzero(self.segmentation)
 
             # remove objects that are less than 2,5% of the toal area
-            area_threshold = total_area * 0.025
-            clean_segmentation = remove_small_objects(self.segmentation, min_size=area_threshold)
+            area_threshold = int(total_area * 0.025)
+            try:
+                clean_segmentation = remove_small_objects(self.segmentation, min_size=area_threshold)
+            except TypeError:
+                clean_segmentation = remove_small_objects(self.segmentation, max_size=max(area_threshold - 1, 0))
 
             # get the area and converts it to mm^2
             self.area = np.count_nonzero(clean_segmentation) * (1/self.x_resolution) * (1/self.y_resolution) / 1000000
